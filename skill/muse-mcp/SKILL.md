@@ -32,7 +32,8 @@ Environment variables (also set by the systemd unit at install time):
 - `MCP_SERVER_URL` — the MCP stream endpoint (required)
 - `MCP_API_KEY` / `MCP_BEARER_TOKEN` — bearer token for the server
 - `MCP_KEY_FILE` — file with one `MCP_API_KEY=...` line
-  (default `~/.config/muse-mcp/.env`, must be `600`)
+  (default `~/.config/muse-mcp/.env`, must be `600` for direct use;
+  the service install sets it to `640` group `muse-mcp`)
 - `MCP_RUN_DIR` — socket + log location (default `<repo>/run`)
 - `MCP_TUNNEL_PROXY` — tunnel proxy for Tailscale hosts on sandboxed VMs
 
@@ -83,8 +84,25 @@ python3 src/mcp_call.py <tool> '<json args>'
 
 The daemon serves JSON-lines over `<repo>/run/mcp.sock`:
 `{"id", "tool", "arguments"}` / `{"id", "list": true}` /
-`{"id", "status": true}` → `{"id", "result"}` or `{"id", "error"}`.
-It pings the session every 30 s and reconnects with backoff.
+`{"id", "status": true}` → `{"id", "result", "correlation_id"}` or
+`{"id", "error", "correlation_id"}`. Requests may carry
+`correlation_id` (generated if absent); logs are structured JSON
+with that id. It pings the session every 30 s and reconnects with
+backoff (2 s doubling, capped at 60 s, one retry per call).
+Requests are capped at 1 MiB, replies at 10 MiB.
+
+## Tests and hardening
+
+- Run the suite before reporting success:
+  `.venv/bin/python -m pytest tests/ -q` and
+  `.venv/bin/python -m ruff check src/ tests/`. CI runs both on
+  push / pull request. New behaviour needs a failing test first.
+- The service runs as the dedicated user `muse-mcp` (created by
+  `install`), hardened (`NoNewPrivileges`, `PrivateTmp`,
+  `ProtectSystem=strict`, `ProtectHome=read-only`,
+  `MemoryMax=512M`, `CPUQuota=50%`). Never edit the installed unit
+  by hand — change the template and re-run `install`.
+- Full security review: `SECURITY.md` in the repo root.
 
 ## Safety rules
 

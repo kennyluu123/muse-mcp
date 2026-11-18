@@ -8,13 +8,15 @@ on every invocation. Serves tool calls over a Unix socket (JSON-lines):
   request  {"id": <n>, "tool": "<name>", "arguments": {...}}
            {"id": <n>, "list": true}
            {"id": <n>, "status": true}
-  response {"id": <n>, "result": [...]}
-           {"id": <n>, "error": "<msg>"}
+           (any request may carry "correlation_id"; it is echoed in the
+           reply and attached to log lines for that request)
+  response {"id": <n>, "result": [...], "correlation_id": "<id>"}
+           {"id": <n>, "error": "<msg>", "correlation_id": "<id>"}
 
 Auth: the API key is read at runtime from the key file (MCP_KEY_FILE,
 default ~/.config/muse-mcp/.env, 600 perms), sent as x-api-key +
 Authorization Bearer. The key is NEVER printed or logged (log lines are
-scrubbed).
+scrubbed). A key file with group/other permission bits is refused.
 
 Configuration (environment):
   MCP_SERVER_URL    the MCP stream endpoint (required)
@@ -28,18 +30,25 @@ Configuration (environment):
 Auto-reconnect: a maintain loop holds the session, pings it every 30 s,
 and reconnects with backoff (2 s doubling to 60 s) if it drops. Tool calls
 that hit a transport error wake the ping immediately and retry once after
-reconnect.
+reconnect. Reconnects never re-send credentials to a different server and
+never grow unbounded: at most one retry per call, backoff capped at 60 s.
 
-Logs: daemon.log in the run directory. Only tool names, ids and statuses are
-logged — never arguments, results, or the key.
+Logs: daemon.log in the run directory, one JSON object per line
+(structured logging: timestamp, level, message, correlation_id).
+Only tool names, ids and statuses are logged — never arguments, results,
+or the key.
 """
+
 import asyncio
+import contextvars
 import json
 import logging
 import os
 import signal
-import sys
+import stat
 import urllib.parse
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx2 as httpx
@@ -59,8 +68,11 @@ PING_INTERVAL = 30
 CONNECT_WAIT = 30
 CALL_TIMEOUT = 60
 RETRY_WAIT = 20
+MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB per socket request line
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB per socket reply
 
 _KEY = ""  # cached key value, used ONLY to scrub it out of log lines
+correlation_id_var = contextvars.ContextVar("correlation_id", default=None)
 
 
 def _scrub(text):
@@ -69,26 +81,121 @@ def _scrub(text):
     return text
 
 
+def new_correlation_id():
+    """Short unique id for tracing one request through logs and replies."""
+    return uuid.uuid4().hex[:12]
+
+
+def next_backoff(current, cap=60.0):
+    """Exponential backoff, doubling each time, capped so reconnects can
+    neither spin hot nor wait forever."""
+    return min(current * 2, cap)
+
+
+def key_file_is_safe(path):
+    """True only if *path* exists, is a regular file, and is owner-only."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    return (st.st_mode & 0o077) == 0
+
+
+def socket_path_is_safe(path):
+    """True only if *path* is safe to bind/unlink: it must not be a
+    symlink, must not live under a symlinked directory, and if it already
+    exists it must be a Unix socket (not a regular file planted there)."""
+    path = Path(path)
+    if path.is_symlink():
+        return False
+    for parent in path.parents:
+        if parent.is_symlink():
+            return False
+    if path.exists():
+        try:
+            return stat.S_ISSOCK(path.stat().st_mode)
+        except OSError:
+            return False
+    return True
+
+
+def validate_request(req):
+    """Return an error string for a malformed socket request, else None."""
+    if not isinstance(req, dict):
+        return "request must be a JSON object"
+    if "id" not in req:
+        return "request missing id"
+    if "arguments" in req and not isinstance(req["arguments"], dict):
+        return "arguments must be an object"
+    has_tool = "tool" in req
+    has_list = bool(req.get("list"))
+    has_status = bool(req.get("status"))
+    if has_tool:
+        tool = req["tool"]
+        if not isinstance(tool, str) or not tool.strip():
+            return "tool must be a non-empty string"
+    if not (has_tool or has_list or has_status):
+        return "unknown request"
+    return None
+
+
+class JsonLogFormatter(logging.Formatter):
+    """One JSON object per log line: timestamp, level, logger, message,
+    correlation_id (from the record or the current context)."""
+
+    def format(self, record):
+        corr = getattr(record, "correlation_id", None) or correlation_id_var.get()
+        payload = {
+            "timestamp": datetime.fromtimestamp(
+                record.created, tz=timezone.utc
+            ).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if corr:
+            payload["correlation_id"] = corr
+        if record.exc_info:
+            payload["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False)
+
+
 class _ScrubFilter(logging.Filter):
     def filter(self, record):
-        record.msg = _scrub(str(record.msg))
+        # Scrub only string values; converting numbers to str would break
+        # %-formatting (e.g. "%d" with an int arg turned into "2").
+        if isinstance(record.msg, str):
+            record.msg = _scrub(record.msg)
         if record.args:
-            record.args = tuple(_scrub(str(a)) for a in record.args)
+            record.args = tuple(
+                _scrub(a) if isinstance(a, str) else a for a in record.args
+            )
+        record.correlation_id = correlation_id_var.get()
         return True
 
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
+    format="%(message)s",
     handlers=[logging.FileHandler(LOG_PATH), logging.StreamHandler()],
 )
+for _handler in logging.getLogger().handlers:
+    _handler.setFormatter(JsonLogFormatter())
 log = logging.getLogger("mcp_daemon")
 log.addFilter(_ScrubFilter())
 
 
 def load_key():
-    """Read the API key from the 600-perm file. Returns '' if unavailable."""
+    """Read the API key from the 600-perm file. Returns '' if unavailable
+    or if the file has loose permissions (refused, never loaded)."""
     global _KEY
+    if not key_file_is_safe(KEY_FILE):
+        log.warning(
+            "refusing key file %s: must exist and be owner-only (0600)", KEY_FILE
+        )
+        return ""
     try:
         with open(KEY_FILE) as f:
             for line in f:
@@ -131,8 +238,14 @@ def use_tunnel_proxy():
     proxy = _tunnel_proxy_url()
     if not proxy:
         return
-    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                "http_proxy", "https_proxy", "all_proxy"):
+    for var in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
         os.environ[var] = proxy
 
 
@@ -157,7 +270,7 @@ class Daemon:
             if self.stop:
                 break
             delay = self.backoff
-            self.backoff = min(self.backoff * 2, 60)
+            self.backoff = next_backoff(self.backoff)
             log.info("reconnecting in %.0fs", delay)
             try:
                 await asyncio.sleep(delay)
@@ -173,12 +286,18 @@ class Daemon:
         headers = {"x-api-key": key, "Authorization": f"Bearer {key}"}
         use_tunnel_proxy()
         async with httpx.AsyncClient(headers=headers, timeout=60) as http_client:
-            async with streamable_http_client(URL, http_client=http_client) as (read, write):
+            async with streamable_http_client(URL, http_client=http_client) as (
+                read,
+                write,
+            ):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     info = session.server_info
-                    log.info("connected: server=%s version=%s",
-                             getattr(info, "name", "?"), getattr(info, "version", "?"))
+                    log.info(
+                        "connected: server=%s version=%s",
+                        getattr(info, "name", "?"),
+                        getattr(info, "version", "?"),
+                    )
                     self.session = session
                     self.connected.set()
                     self.backoff = 2.0
@@ -220,8 +339,7 @@ class Daemon:
             if session is None:
                 raise RuntimeError("MCP session not connected")
             res = await asyncio.wait_for(session.list_tools(), timeout=CALL_TIMEOUT)
-        return [{"name": t.name, "description": t.description or ""}
-                for t in res.tools]
+        return [{"name": t.name, "description": t.description or ""} for t in res.tools]
 
     async def call_tool(self, name, arguments):
         for attempt in (1, 2):
@@ -232,13 +350,18 @@ class Daemon:
                     raise RuntimeError("MCP session not connected")
                 try:
                     res = await asyncio.wait_for(
-                        session.call_tool(name, arguments), timeout=CALL_TIMEOUT)
+                        session.call_tool(name, arguments), timeout=CALL_TIMEOUT
+                    )
                 except Exception as e:
                     # transport/session failure: wake the heartbeat so it
                     # reconnects promptly, then retry once on the new session
                     self.check_now.set()
-                    log.warning("call %s failed (attempt %d): %s",
-                                name, attempt, _scrub(str(e))[:200])
+                    log.warning(
+                        "call %s failed (attempt %d): %s",
+                        name,
+                        attempt,
+                        _scrub(str(e))[:200],
+                    )
                     if attempt == 1:
                         continue
                     raise RuntimeError(f"call {name} failed: {_scrub(str(e))[:200]}")
@@ -250,43 +373,71 @@ class Daemon:
                 if getattr(c, "type", "") == "text":
                     out.append({"type": "text", "text": c.text})
                 else:
-                    out.append({"type": getattr(c, "type", "?"),
-                                "text": getattr(c, "text", "")})
+                    out.append(
+                        {
+                            "type": getattr(c, "type", "?"),
+                            "text": getattr(c, "text", ""),
+                        }
+                    )
             return out
         raise RuntimeError("unreachable")
 
     # -- socket server ---------------------------------------------------
     async def handle_conn(self, reader, writer):
-        peer = "client"
         try:
             while True:
-                line = await reader.readline()
+                try:
+                    line = await reader.readline()
+                except ValueError:
+                    await self._reply(writer, None, None, "request too large")
+                    break
                 if not line:
                     break
+                if len(line) > MAX_REQUEST_BYTES:
+                    await self._reply(writer, None, None, "request too large")
+                    continue
                 try:
                     req = json.loads(line)
                 except json.JSONDecodeError:
                     await self._reply(writer, None, None, "invalid JSON")
                     continue
-                req_id = req.get("id")
+                req_id = req.get("id") if isinstance(req, dict) else None
+                corr = (
+                    req.get("correlation_id") if isinstance(req, dict) else None
+                ) or new_correlation_id()
+                token = correlation_id_var.set(corr)
                 try:
-                    if req.get("list"):
-                        result = await self.list_tools()
-                        await self._reply(writer, req_id, result, None)
-                    elif req.get("status"):
-                        result = {"connected": self.connected.is_set(),
-                                  "server": URL}
-                        await self._reply(writer, req_id, result, None)
-                    elif req.get("tool"):
-                        log.info("call id=%s tool=%s", req_id, req.get("tool"))
-                        result = await self.call_tool(
-                            req["tool"], req.get("arguments") or {})
-                        await self._reply(writer, req_id, result, None)
-                        log.info("done id=%s tool=%s", req_id, req.get("tool"))
-                    else:
-                        await self._reply(writer, req_id, None, "unknown request")
-                except Exception as e:
-                    await self._reply(writer, req_id, None, _scrub(str(e))[:500])
+                    err = validate_request(req)
+                    if err is not None:
+                        await self._reply(writer, req_id, None, err, corr)
+                        continue
+                    try:
+                        if req.get("list"):
+                            result = await self.list_tools()
+                            await self._reply(writer, req_id, result, None, corr)
+                        elif req.get("status"):
+                            result = {
+                                "connected": self.connected.is_set(),
+                                "server": URL,
+                            }
+                            await self._reply(writer, req_id, result, None, corr)
+                        elif req.get("tool"):
+                            log.info("call id=%s tool=%s", req_id, req.get("tool"))
+                            result = await self.call_tool(
+                                req["tool"], req.get("arguments") or {}
+                            )
+                            await self._reply(writer, req_id, result, None, corr)
+                            log.info("done id=%s tool=%s", req_id, req.get("tool"))
+                        else:
+                            await self._reply(
+                                writer, req_id, None, "unknown request", corr
+                            )
+                    except Exception as e:
+                        await self._reply(
+                            writer, req_id, None, _scrub(str(e))[:500], corr
+                        )
+                finally:
+                    correlation_id_var.reset(token)
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception as e:
@@ -297,22 +448,36 @@ class Daemon:
             except Exception:
                 pass
 
-    async def _reply(self, writer, req_id, result, error):
+    async def _reply(self, writer, req_id, result, error, correlation_id=None):
         msg = {"id": req_id}
+        if correlation_id:
+            msg["correlation_id"] = correlation_id
         if error is not None:
             msg["error"] = error
         else:
             msg["result"] = result
-        writer.write((json.dumps(msg) + "\n").encode())
+        data = (json.dumps(msg) + "\n").encode()
+        if len(data) > MAX_RESPONSE_BYTES:
+            msg = {"id": req_id, "error": "response too large"}
+            if correlation_id:
+                msg["correlation_id"] = correlation_id
+            data = (json.dumps(msg) + "\n").encode()
+        writer.write(data)
         await writer.drain()
 
     async def serve(self):
+        if SOCK_PATH.exists() and not socket_path_is_safe(SOCK_PATH):
+            raise RuntimeError(
+                f"refusing to bind unsafe socket path {SOCK_PATH}: "
+                "symlink or non-socket file present"
+            )
         try:
             SOCK_PATH.unlink()
         except FileNotFoundError:
             pass
         server = await asyncio.start_unix_server(
-            self.handle_conn, path=str(SOCK_PATH))
+            self.handle_conn, path=str(SOCK_PATH), limit=MAX_REQUEST_BYTES + 1024
+        )
         os.chmod(SOCK_PATH, 0o600)
         log.info("listening on %s", SOCK_PATH)
         async with server:
@@ -351,10 +516,16 @@ async def main():
         except asyncio.CancelledError:
             pass
         try:
-            SOCK_PATH.unlink()
+            if SOCK_PATH.exists() and socket_path_is_safe(SOCK_PATH):
+                SOCK_PATH.unlink()
         except FileNotFoundError:
             pass
         log.info("stopped")
+
+
+def run_daemon():
+    """Sync entry point for the ``muse-mcp-daemon`` console script."""
+    asyncio.run(main())
 
 
 if __name__ == "__main__":

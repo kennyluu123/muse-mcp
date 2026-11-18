@@ -1,5 +1,8 @@
 # Muse MCP
 
+[![CI](https://github.com/kennyluu123/muse-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/kennyluu123/muse-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 A small toolkit for talking to a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
 server over streamable HTTP, using the official `mcp` Python SDK.
 
@@ -16,7 +19,14 @@ It has two ways to call tools:
 ```
 muse-mcp/
 ├── README.md
-├── requirements.txt
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── LICENSE
+├── pyproject.toml        package metadata, pinned mcp==2.3.0, entry points
+├── requirements.txt      same pin as pyproject.toml
+├── tests/                pytest suite (see Tests below)
+├── .github/workflows/ci.yml   pytest + ruff on push / pull request
 ├── src/
 │   ├── mcp_client.py    one-shot client: list / call
 │   ├── mcp_daemon.py    persistent session daemon (Unix socket, JSON-lines)
@@ -28,6 +38,33 @@ muse-mcp/
 └── skill/
     └── muse-mcp/        agent skill: SKILL.md + skill.yaml
 ```
+
+## Tests
+
+```bash
+.venv/bin/python -m pip install pytest pytest-asyncio ruff
+.venv/bin/python -m pytest tests/ -q
+.venv/bin/python -m ruff check src/ tests/
+.venv/bin/python -m ruff format --check src/ tests/
+```
+
+Tests cover the one-shot client, daemon lifecycle (with fake MCP
+sessions, no live server needed), reconnect/backoff, Unix-socket
+handling, secret handling, and request/response bounds. CI runs the
+same commands on every push and pull request.
+
+## Packaging and releases
+
+- Python `>= 3.12`, `mcp` pinned exactly to `2.3.0` in both
+  `pyproject.toml` and `requirements.txt`. Bump the SDK only after the
+  full test suite passes on the new version, in the same change.
+- Console entry points (after `pip install .`): `muse-mcp-client`,
+  `muse-mcp-call`, `muse-mcp-daemon`.
+- Version: `0.1.0` in `pyproject.toml`, following
+  [Semantic Versioning](https://semver.org/). Releases are tagged
+  `vX.Y.Z` on `main`; changes are listed in `CHANGELOG.md`.
+  Bug fixes land on `main` first; see `CONTRIBUTING.md`.
+- License: MIT (`LICENSE`).
 
 ## Quickstart
 
@@ -65,6 +102,16 @@ sudo scripts/muse-mcp-util.sh install "$MCP_SERVER_URL"
 sudo scripts/muse-mcp-util.sh install "$MCP_SERVER_URL" ~/.config/muse-mcp/.env http://proxy:3130
 ```
 
+Install creates the dedicated system user `muse-mcp` (no login) and runs
+the daemon as that user, hardened (`NoNewPrivileges`, `PrivateTmp`,
+`ProtectSystem=strict`, `ProtectHome=read-only`, `MemoryMax=512M`,
+`CPUQuota=50%`). On a normal machine the repo `run/` directory and the
+key file are group-owned by `muse-mcp` (key file `0640`); on VMs where
+those files are host-owned and `chown` is not permitted, install falls
+back to `/var/lib/muse-mcp/run` and a `0600` copy of the key at
+`/etc/muse-mcp/key.env` (the original key file is left untouched —
+rotate the key in both places if you rotate it).
+
 Then call tools through the daemon — no per-call startup cost:
 
 ```bash
@@ -92,13 +139,30 @@ line):
 request  {"id": 1, "tool": "<name>", "arguments": {...}}
          {"id": 1, "list": true}
          {"id": 1, "status": true}
-response {"id": 1, "result": [...]}
-         {"id": 1, "error": "<msg>"}
+response {"id": 1, "result": [...], "correlation_id": "<id>"}
+         {"id": 1, "error": "<msg>", "correlation_id": "<id>"}
 ```
+
+Any request may carry `"correlation_id"`; the daemon echoes it in the
+reply and attaches it to log lines for that request (it generates one
+if absent). Requests are capped at 1 MiB, replies at 10 MiB.
 
 The daemon pings the session every 30 s and reconnects with backoff
 (2 s doubling to 60 s) if it drops. A tool call that hits a transport error
 retries once after reconnect.
+
+## Observability
+
+Daemon logs (`<repo>/run/daemon.log`, plus the journal) are structured
+JSON, one object per line: `timestamp`, `level`, `logger`, `message`,
+`correlation_id`. Only tool names, request ids, and statuses are
+logged — never arguments, results, or the key. Use `doctor` for an
+actionable health check (service, hardening flags, socket, key-file
+permissions, log tail, daemon status, endpoint):
+
+```bash
+scripts/muse-mcp-util.sh doctor
+```
 
 ## Configuration
 
@@ -132,5 +196,20 @@ key file at `600` permissions and never commit it.
 - The API key lives only in the key file / environment — never in the repo,
   never in logs (daemon log lines are scrubbed), never in shell history
   (prefer the key file over `export`).
-- The daemon socket is `0600` and the key file should be `0600`.
+- The key file must be owner-only (`0600`); the daemon and the client
+  refuse a looser file and do not load the key from it. When installed
+  as a service, the file is `0640` group `muse-mcp` so the service user
+  can read it and nobody else can.
+- The daemon socket is `0600`, and the daemon refuses to bind if the
+  socket path is a symlink, under a symlinked directory, or an existing
+  non-socket file.
+- The systemd service runs as the dedicated non-root user `muse-mcp`
+  with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`,
+  `ProtectHome=read-only` (plus `ReadWritePaths` for the run directory),
+  and `MemoryMax=512M` / `CPUQuota=50%` limits. On VMs where the repo
+  files are host-owned and `chown` is not permitted, install uses
+  `/var/lib/muse-mcp/run` and a `0600` key copy at
+  `/etc/muse-mcp/key.env` instead — see README.md.
+- Full review: `SECURITY.md`. To report a vulnerability, contact the
+  maintainer privately (see `SECURITY.md`) — do not open a public issue.
 - `run/` (socket, log) and `.venv/` are git-ignored.

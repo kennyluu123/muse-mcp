@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=muse-mcp
+Group=muse-mcp
 ExecStart=__PYTHON__ __PROJECT_ROOT__/src/mcp_daemon.py
 WorkingDirectory=__PROJECT_ROOT__
 Restart=on-failure
@@ -12,7 +14,22 @@ RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 Environment=MCP_SERVER_URL=__SERVER_URL__
 Environment=MCP_KEY_FILE=__KEY_FILE__
+Environment=MCP_RUN_DIR=__RUN_DIR__
 Environment=MCP_TUNNEL_PROXY=__TUNNEL_PROXY__
+# Hardening: dedicated non-root account, no new privileges, private /tmp,
+# read-only system and home except the daemon run directory (socket + log).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__PROJECT_ROOT__/run __RUN_DIR__
+# Resource limits: a runaway daemon cannot exhaust the host.
+MemoryMax=512M
+CPUQuota=50%
+LimitNOFILE=1024
+# Graceful shutdown: SIGTERM stops the daemon, which unlinks its socket.
+KillSignal=SIGTERM
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target
