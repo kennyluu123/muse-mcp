@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-mcp"
+version = "0.1.0"
+description = "Talk to an MCP server over streamable HTTP with the official Python SDK: one-shot client and persistent daemon."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [{ name = "kennyluu123" }]
+keywords = ["mcp", "model-context-protocol", "daemon"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    # Pinned exactly: the code depends on SDK 2.3.0 behaviour (httpx2,
+    # streamable_http_client yielding 2 values, CallToolResult.is_error).
+    # Bump only after running the full test suite against the new version
+    # and updating requirements.txt to match. See SECURITY.md / README.
+    "mcp==2.3.0",
+]
+
+[project.scripts]
+muse-mcp-client = "mcp_client:main"
+muse-mcp-call = "mcp_call:main"
+muse-mcp-daemon = "mcp_daemon:run_daemon"
+
+[project.urls]
+Homepage = "https://github.com/kennyluu123/muse-mcp"
+Issues = "https://github.com/kennyluu123/muse-mcp/issues"
+
+[tool.setuptools]
+py-modules = ["mcp_client", "mcp_daemon", "mcp_call"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[dependency-groups]
+dev = [
+    "pytest==8.3.5",
+    "pytest-asyncio==0.25.3",
+    "ruff==0.9.6",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
