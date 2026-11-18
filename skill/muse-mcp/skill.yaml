@@ -1,0 +1,7 @@
+---
+name: "muse-mcp"
+title: "Muse MCP"
+description: "Use when talking to an MCP server over streamable HTTP with the official Python SDK: list/call tools with the one-shot client, keep a persistent session alive with the daemon for fast repeat calls, or install/manage the daemon as a systemd service that starts at boot."
+category: "Work and knowledge"
+include_in_prompt: false
+---

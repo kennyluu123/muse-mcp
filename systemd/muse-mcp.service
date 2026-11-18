@@ -1,0 +1,18 @@
+[Unit]
+Description=Muse MCP persistent session daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=__PYTHON__ __PROJECT_ROOT__/src/mcp_daemon.py
+WorkingDirectory=__PROJECT_ROOT__
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=MCP_SERVER_URL=__SERVER_URL__
+Environment=MCP_KEY_FILE=__KEY_FILE__
+Environment=MCP_TUNNEL_PROXY=__TUNNEL_PROXY__
+
+[Install]
+WantedBy=multi-user.target
