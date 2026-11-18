@@ -41,6 +41,7 @@ or the key.
 
 import asyncio
 import contextvars
+import grp
 import json
 import logging
 import os
@@ -92,21 +93,56 @@ def next_backoff(current, cap=60.0):
     return min(current * 2, cap)
 
 
+# Key-file modes (review point 1, documented in README.md / SECURITY.md):
+#   * direct use — the one-shot client, or the daemon run by the key
+#     owner: 0600 only. See key_file_is_safe() below.
+#   * service use — the daemon run as the dedicated service account:
+#     0600, or 0640 with group SERVICE_USER. Any other group, or any
+#     other mode (0644, 0660, ...), is rejected.
+# The one-shot client never accepts 0640.
+SERVICE_USER = "muse-mcp"
+
+
 def key_file_is_safe(path):
-    """True only if *path* exists, is a regular file, and is owner-only."""
+    """True only if *path* exists, is a regular file, and is owner-only
+    (mode 0600, no group/other bits). This is the direct-use rule; it
+    deliberately rejects 0640, which is a service-only mode."""
     try:
         st = Path(path).stat()
     except OSError:
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
-    return (st.st_mode & 0o077) == 0
+    return (st.st_mode & 0o777) == 0o600
+
+
+def daemon_key_file_is_safe(path):
+    """True for the modes the daemon accepts: 0600 (direct use), or
+    0640 with group SERVICE_USER (service use, so the daemon can read
+    a key file owned by someone else without it being world-readable).
+    0640 with any other group, and every other mode, is rejected."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    mode = st.st_mode & 0o777
+    if mode == 0o600:
+        return True
+    if mode == 0o640:
+        try:
+            return grp.getgrgid(st.st_gid).gr_name == SERVICE_USER
+        except (KeyError, OSError):
+            return False
+    return False
 
 
 def socket_path_is_safe(path):
-    """True only if *path* is safe to bind/unlink: it must not be a
-    symlink, must not live under a symlinked directory, and if it already
-    exists it must be a Unix socket (not a regular file planted there)."""
+    """True only if *path* is safe to replace by atomic rename: it must
+    not be a symlink, must not live under a symlinked directory, and if
+    it already exists it must be a Unix socket (not a regular file
+    planted there). A symlink or regular file is never replaced."""
     path = Path(path)
     if path.is_symlink():
         return False
@@ -188,12 +224,15 @@ log.addFilter(_ScrubFilter())
 
 
 def load_key():
-    """Read the API key from the 600-perm file. Returns '' if unavailable
-    or if the file has loose permissions (refused, never loaded)."""
+    """Read the API key from the key file. Returns '' if unavailable
+    or if the file mode is not one the daemon accepts (0600, or 0640
+    with group muse-mcp). A refused file is never loaded."""
     global _KEY
-    if not key_file_is_safe(KEY_FILE):
+    if not daemon_key_file_is_safe(KEY_FILE):
         log.warning(
-            "refusing key file %s: must exist and be owner-only (0600)", KEY_FILE
+            "refusing key file %s: must be 0600, or 0640 group %s",
+            KEY_FILE,
+            SERVICE_USER,
         )
         return ""
     try:
@@ -257,6 +296,7 @@ class Daemon:
         self.lock = asyncio.Lock()
         self.stop = False
         self.backoff = 2.0
+        self._bound_ino = None  # inode of the socket this daemon bound
 
     # -- session maintenance -------------------------------------------
     async def maintain(self):
@@ -465,23 +505,106 @@ class Daemon:
         writer.write(data)
         await writer.drain()
 
-    async def serve(self):
-        if SOCK_PATH.exists() and not socket_path_is_safe(SOCK_PATH):
-            raise RuntimeError(
-                f"refusing to bind unsafe socket path {SOCK_PATH}: "
-                "symlink or non-socket file present"
-            )
+    def _safe_unlink_own_socket(self):
+        """Remove the socket this daemon bound, and only that socket:
+        the path must still be a Unix socket whose inode matches the
+        one recorded at bind time. A symlink, a regular file, or a
+        socket bound by someone else is left alone."""
+        if getattr(self, "_bound_ino", None) is None:
+            return
+        try:
+            st = os.lstat(SOCK_PATH)
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
+        if not stat.S_ISSOCK(st.st_mode):
+            return
+        if st.st_ino != self._bound_ino:
+            return
         try:
             SOCK_PATH.unlink()
         except FileNotFoundError:
             pass
+        except OSError:
+            pass
+
+    async def serve(self):
+        """Bind the Unix socket TOCTOU-safely (review point 2).
+
+        The old code checked the path and then unlinked it: between
+        the check and the unlink, the path could be swapped for a
+        symlink to a victim file, and the unlink would delete that
+        file. This version never unlinks the destination path at all:
+        it binds a PID-unique temp socket in the same directory,
+        chmods it 0600, re-validates the destination immediately
+        before the swap, and atomically renames the temp socket into
+        place. rename() replaces the directory entry itself, so even
+        a symlink swapped in at the last moment is replaced, never
+        followed — its target is untouched. A pre-existing symlink or
+        regular file is refused outright.
+        """
+        self._bound_ino = None
+        try:
+            st = os.lstat(SOCK_PATH)
+        except FileNotFoundError:
+            st = None
+        except OSError as e:
+            raise RuntimeError(f"cannot inspect socket path {SOCK_PATH}: {e}")
+        if st is not None and not socket_path_is_safe(SOCK_PATH):
+            raise RuntimeError(
+                f"refusing to bind unsafe socket path {SOCK_PATH}: "
+                "symlink or non-socket file present"
+            )
+        tmp_path = SOCK_PATH.with_name(f".mcp.sock.{os.getpid()}.tmp")
+        try:
+            tmp_st = os.lstat(tmp_path)
+        except FileNotFoundError:
+            tmp_st = None
+        if tmp_st is not None:
+            # A PID-unique temp path should not exist; refuse rather
+            # than unlinking something we did not create.
+            raise RuntimeError(f"refusing to use existing temp socket {tmp_path}")
         server = await asyncio.start_unix_server(
-            self.handle_conn, path=str(SOCK_PATH), limit=MAX_REQUEST_BYTES + 1024
+            self.handle_conn, path=str(tmp_path), limit=MAX_REQUEST_BYTES + 1024
         )
-        os.chmod(SOCK_PATH, 0o600)
+        try:
+            os.chmod(tmp_path, 0o600)
+            # Re-validate the destination immediately before the swap.
+            try:
+                st = os.lstat(SOCK_PATH)
+            except FileNotFoundError:
+                st = None
+            if st is not None and not socket_path_is_safe(SOCK_PATH):
+                raise RuntimeError(
+                    f"refusing to bind unsafe socket path {SOCK_PATH}: "
+                    "symlink or non-socket file present"
+                )
+            self._bound_ino = os.lstat(tmp_path).st_ino
+            os.rename(tmp_path, SOCK_PATH)
+        except BaseException:
+            server.close()
+            try:
+                await server.wait_closed()
+            except Exception:
+                pass
+            # The temp socket is ours; remove it if it is still there.
+            try:
+                tmp_st = os.lstat(tmp_path)
+            except FileNotFoundError:
+                tmp_st = None
+            if tmp_st is not None and stat.S_ISSOCK(tmp_st.st_mode):
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
         log.info("listening on %s", SOCK_PATH)
-        async with server:
-            await server.serve_forever()
+        try:
+            async with server:
+                await server.serve_forever()
+        finally:
+            self._safe_unlink_own_socket()
 
 
 async def main():
@@ -515,11 +638,10 @@ async def main():
             await maintain_task
         except asyncio.CancelledError:
             pass
-        try:
-            if SOCK_PATH.exists() and socket_path_is_safe(SOCK_PATH):
-                SOCK_PATH.unlink()
-        except FileNotFoundError:
-            pass
+        # serve() already cleans up its own socket on cancellation;
+        # this is a belt-and-braces pass that only removes a socket
+        # this daemon bound (inode-checked, never a symlink/file).
+        daemon._safe_unlink_own_socket()
         log.info("stopped")
 
 

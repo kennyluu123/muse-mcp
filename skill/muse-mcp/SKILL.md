@@ -108,7 +108,11 @@ Requests are capped at 1 MiB, replies at 10 MiB.
 
 - Never print, log, or paste the API key. Never write it into the repo,
   a script, or a log. The daemon scrubs it from log lines; keep it that way.
-- The key file must be `600`. Never commit `run/` or `.venv/` (git-ignored).
+- The key file must be `0600` for direct use. When the daemon runs as
+  the service user `muse-mcp`, `0600` or `0640` group `muse-mcp` is
+  accepted; `0640` with any other group, and every other mode, is
+  rejected. The one-shot client never accepts `0640`. Never commit
+  `run/` or `.venv/` (git-ignored).
 - Verify the daemon is the only instance running before starting another:
   `pgrep -af "mcp_daemon.py"` should show exactly one process.
 - After any restructure, update the systemd unit (`ExecStart`,

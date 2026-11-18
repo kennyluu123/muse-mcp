@@ -80,6 +80,19 @@ def test_key_file_only_loaded_for_configured_server(client, monkeypatch, tmp_pat
     assert os.environ.get("MCP_API_KEY") == "from-file-token"
 
 
+def test_key_file_with_0640_is_rejected_by_client(client, monkeypatch, tmp_path):
+    # The one-shot client accepts 0600 only; 0640 is a service-only mode
+    # and the client must never trust it (review point 1).
+    key_file = tmp_path / ".env"
+    key_file.write_text("MCP_API_KEY=from-file-token\n")
+    key_file.chmod(0o640)
+    monkeypatch.setenv("MCP_KEY_FILE", str(key_file))
+    importlib.reload(client)
+    assert client.key_file_is_safe(key_file) is False
+    client.load_env_file("https://mcp.example.test/mcp")
+    assert os.environ.get("MCP_API_KEY") is None
+
+
 def test_key_file_with_loose_permissions_is_rejected(client, monkeypatch, tmp_path):
     key_file = tmp_path / ".env"
     key_file.write_text("MCP_API_KEY=from-file-token\n")

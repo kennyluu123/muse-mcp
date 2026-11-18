@@ -70,16 +70,18 @@ def is_tailnet_host(host):
 
 
 def key_file_is_safe(path):
-    """True only if *path* exists, is a regular file, and is owner-only
-    (no group/other permission bits). A missing or loose file is unsafe:
-    the key in it must not be trusted."""
+    """True only if *path* exists, is a regular file, and has mode
+    0600 exactly. The one-shot client accepts 0600 ONLY: 0640 is a
+    service-only mode for the daemon (0600, or 0640 group muse-mcp)
+    and the client must never trust it. A missing or loose file is
+    unsafe: the key in it must not be trusted."""
     try:
         st = Path(path).stat()
     except OSError:
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
-    return (st.st_mode & 0o077) == 0
+    return (st.st_mode & 0o777) == 0o600
 
 
 def _use_tunnel_proxy(url):

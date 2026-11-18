@@ -6,9 +6,13 @@ requests, and daemon lifecycle (connect / retry / heartbeat) with a
 fake MCP session -- no live server needed.
 """
 
+import asyncio
+import grp
 import importlib
 import json
 import logging
+import os
+import socket
 import sys
 from pathlib import Path
 from unittest import mock
@@ -350,3 +354,179 @@ async def test_list_tools_requires_connection():
     with mock.patch.object(daemon, "CONNECT_WAIT", 0.05):
         with pytest.raises(RuntimeError, match="not connected"):
             await d.list_tools()
+
+
+# -- key-file modes: service vs direct use (review point 1) ---------------
+# Rule (documented in README.md / SECURITY.md):
+#   * direct use (one-shot client, daemon run by the key owner): 0600 only.
+#   * service use (daemon run as user muse-mcp): 0600, or 0640 with
+#     group muse-mcp. Any other group, or any other mode, is rejected.
+#   * the one-shot client never accepts 0640.
+
+
+def _file_group_name(path):
+    return grp.getgrgid(os.stat(path).st_gid).gr_name
+
+
+def test_daemon_key_file_accepts_0600(reload_daemon, tmp_path, monkeypatch):
+    f = tmp_path / "k.env"
+    f.write_text("MCP_API_KEY=x\n")
+    f.chmod(0o600)
+    assert reload_daemon.daemon_key_file_is_safe(f) is True
+
+
+def test_daemon_key_file_accepts_0640_service_group(
+    reload_daemon, tmp_path, monkeypatch
+):
+    f = tmp_path / "k.env"
+    f.write_text("MCP_API_KEY=x\n")
+    f.chmod(0o640)
+    # Point the service-group check at the file's actual group so the
+    # test works on any machine, not only where a muse-mcp group exists.
+    monkeypatch.setattr(reload_daemon, "SERVICE_USER", _file_group_name(f))
+    assert reload_daemon.daemon_key_file_is_safe(f) is True
+
+
+def test_daemon_key_file_rejects_0640_other_group(reload_daemon, tmp_path, monkeypatch):
+    f = tmp_path / "k.env"
+    f.write_text("MCP_API_KEY=x\n")
+    f.chmod(0o640)
+    monkeypatch.setattr(reload_daemon, "SERVICE_USER", "definitely-not-this-group")
+    assert reload_daemon.daemon_key_file_is_safe(f) is False
+
+
+def test_daemon_key_file_rejects_other_modes(reload_daemon, tmp_path):
+    for mode in (0o644, 0o660, 0o666, 0o400, 0o777):
+        f = tmp_path / f"k{mode:o}.env"
+        f.write_text("MCP_API_KEY=x\n")
+        f.chmod(mode)
+        assert reload_daemon.daemon_key_file_is_safe(f) is False, oct(mode)
+
+
+def test_daemon_load_key_accepts_0640_service_group(
+    reload_daemon, tmp_path, monkeypatch
+):
+    f = tmp_path / "k.env"
+    f.write_text("MCP_API_KEY=service-key-123\n")
+    f.chmod(0o640)
+    monkeypatch.setattr(reload_daemon, "SERVICE_USER", _file_group_name(f))
+    reload_daemon.KEY_FILE = f
+    assert reload_daemon.load_key() == "service-key-123"
+
+
+def test_daemon_load_key_rejects_0640_other_group(reload_daemon, tmp_path, monkeypatch):
+    f = tmp_path / "k.env"
+    f.write_text("MCP_API_KEY=service-key-123\n")
+    f.chmod(0o640)
+    monkeypatch.setattr(reload_daemon, "SERVICE_USER", "definitely-not-this-group")
+    reload_daemon.KEY_FILE = f
+    assert reload_daemon.load_key() == ""
+
+
+# -- socket serve: TOCTOU-safe replacement (review point 2) ---------------
+# serve() must never unlink a symlink or a regular file, and must not
+# unlink the pre-existing socket path at all: it binds a temp socket
+# in the same directory and atomically renames it into place.
+
+
+@pytest.mark.asyncio
+async def test_serve_refuses_symlink_and_preserves_target(tmp_path, monkeypatch):
+    target = tmp_path / "victim.txt"
+    target.write_text("do not delete me")
+    monkeypatch.setattr(daemon, "SOCK_PATH", tmp_path / "mcp.sock")
+    (tmp_path / "mcp.sock").symlink_to(target)
+    d = daemon.Daemon()
+    with pytest.raises(RuntimeError, match="unsafe socket path"):
+        await d.serve()
+    assert target.read_text() == "do not delete me"
+    assert (tmp_path / "mcp.sock").is_symlink()
+
+
+@pytest.mark.asyncio
+async def test_serve_refuses_regular_file_and_preserves_it(tmp_path, monkeypatch):
+    victim = tmp_path / "mcp.sock"
+    victim.write_text("do not delete me")
+    monkeypatch.setattr(daemon, "SOCK_PATH", victim)
+    d = daemon.Daemon()
+    with pytest.raises(RuntimeError, match="unsafe socket path"):
+        await d.serve()
+    assert victim.read_text() == "do not delete me"
+
+
+@pytest.mark.asyncio
+async def test_serve_replaces_stale_socket_without_unlinking_it(tmp_path, monkeypatch):
+    # A stale socket left by a dead daemon must be replaceable, but the
+    # old code unlinked it first (TOCTOU window). The new code must bind
+    # a temp path and rename, never calling unlink on the stale path
+    # during startup.
+    stale = tmp_path / "mcp.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(stale))
+    srv.close()  # leaves a stale socket file behind
+    assert stale.exists()
+    monkeypatch.setattr(daemon, "SOCK_PATH", stale)
+    d = daemon.Daemon()
+    unlinked = []
+    orig_unlink = daemon.Path.unlink
+
+    def _recording_unlink(self, *args, **kwargs):
+        if str(self) == str(stale):
+            unlinked.append(str(self))
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(daemon.Path, "unlink", _recording_unlink)
+    task = asyncio.create_task(d.serve())
+    try:
+        # Wait until the daemon is listening on the (new) socket.
+        # NOTE: the client must be async (open_unix_connection) — a
+        # blocking socket here would block this event loop and the
+        # daemon could never answer.
+        data = None
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            if stale.exists() and stale.is_socket():
+                try:
+                    reader, writer = await asyncio.wait_for(
+                        asyncio.open_unix_connection(str(stale)), timeout=1
+                    )
+                    writer.write(b'{"id": 1, "status": true}\n')
+                    await writer.drain()
+                    data = await asyncio.wait_for(reader.readline(), timeout=1)
+                    writer.close()
+                    break
+                except (OSError, asyncio.TimeoutError):
+                    continue
+        assert data is not None, "daemon did not start listening"
+        assert json.loads(data)["result"]["connected"] is False
+        # Startup must not have unlinked the stale socket path.
+        assert unlinked == [], f"serve() unlinked the socket path: {unlinked}"
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    # Shutdown cleanup removes only the socket the daemon itself bound.
+    assert not stale.exists()
+
+
+@pytest.mark.asyncio
+async def test_serve_binds_fresh_socket_and_cleans_up(tmp_path, monkeypatch):
+    sock = tmp_path / "mcp.sock"
+    monkeypatch.setattr(daemon, "SOCK_PATH", sock)
+    d = daemon.Daemon()
+    task = asyncio.create_task(d.serve())
+    try:
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            if sock.exists():
+                break
+        assert sock.is_socket()
+        assert oct(sock.stat().st_mode & 0o777) == "0o600"
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    assert not sock.exists()

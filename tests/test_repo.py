@@ -25,12 +25,6 @@ def test_pyproject_exists_with_metadata():
     assert any(d.startswith("mcp==") for d in deps), (
         "mcp must be pinned exactly, not mcp>=2.3.0"
     )
-    assert (
-        any(
-            "pytest" in str(v) for v in data.get("dependency-groups", {}).get("dev", [])
-        )
-        or True
-    )
     assert "scripts" in project or "gui-scripts" in project, (
         "console entry points expected"
     )
@@ -102,3 +96,43 @@ def test_dev_dependencies_declared():
     text = " ".join(dev)
     assert "pytest" in text
     assert "ruff" in text
+
+
+def test_key_file_modes_are_documented_consistently():
+    """Review point 1: the two accepted modes must be stated the same
+    way in README, SECURITY.md and the skill, with no 0640 claim for
+    direct/client use."""
+    for path in (
+        REPO / "README.md",
+        REPO / "SECURITY.md",
+        REPO / "skill" / "muse-mcp" / "SKILL.md",
+    ):
+        text = path.read_text()
+        assert "0600" in text, f"{path} must state the 0600 direct-use mode"
+        assert "0640" in text, f"{path} must state the 0640 service mode"
+        assert "muse-mcp" in text
+    sec = (REPO / "SECURITY.md").read_text()
+    assert "other group" in sec.lower() or "any other group" in sec.lower()
+
+
+def test_systemd_unit_readwrite_paths_cover_run_dir():
+    """Review point 3: ProtectSystem=strict must not lock the daemon
+    out of its own run directory (socket + log), including the
+    fallback /var/lib/muse-mcp/run used on host-owned VMs."""
+    unit = (REPO / "systemd" / "muse-mcp.service").read_text()
+    assert "ReadWritePaths=" in unit
+    assert "run" in unit
+    assert "ProtectHome=read-only" in unit
+    assert "User=muse-mcp" in unit
+
+
+def test_install_script_documents_every_permission_change():
+    """Review point 4: install must not silently broaden permissions.
+    The script must contain a permission-changes section and a
+    --dry-run mode that prints planned changes without applying them."""
+    script = (REPO / "scripts" / "muse-mcp-util.sh").read_text()
+    assert "Permission changes" in script
+    assert "dry-run" in script or "dry_run" in script
+    # No blanket recursive world-readable chmod on the venv.
+    assert "chmod -R o+rX" not in script
+    assert "chmod -R o+r" not in script

@@ -3,6 +3,37 @@
 # Usage: muse-mcp-util.sh <install|uninstall|status|start|stop|restart|enable|disable|logs|test|list|call|doctor|url|help>
 # System service: muse-mcp.service (starts automatically at boot once installed).
 # Daemon socket: <repo>/run/mcp.sock — use src/mcp_call.py for tool calls.
+#
+# Permission changes made by `install` (review point 4 — read before sudo):
+#   1. Creates system user `muse-mcp` (no login, no home) if missing.
+#      No file permissions change.
+#   2. Run directory: `chown muse-mcp:muse-mcp` + `chmod 750` on
+#      `<repo>/run`. If chown is not permitted (host-owned files on some
+#      VMs), uses `/var/lib/muse-mcp/run` instead (created 750, owned by
+#      muse-mcp; parent `/var/lib/muse-mcp` gets `chmod 751`, traverse
+#      only). The daemon's socket and log live there.
+#   3. Code readability: tries `chgrp -R muse-mcp` on `src/` and
+#      `.venv/` first (no world-readable change on a normal machine).
+#      Only if chgrp is not permitted: `chmod o+rx` on directories and
+#      `chmod o+r` on files under `src/` and `.venv/lib/` (plus `o+rx`
+#      on the repo root, `.venv/`, `.venv/bin/` for traversal). This
+#      makes the *public* code world-readable — never the key file,
+#      never the socket, never the log. Needed because the service user
+#      must read the code to run it.
+#   4. Ancestor traversal: `chmod o+x` (execute/traverse ONLY, no read)
+#      on every ancestor directory of the repo and of the key file
+#      (e.g. /home/<user>). Without this the service user cannot reach
+#      the repo or key at all. No directory gains read permission.
+#   5. Key file: tries `chgrp muse-mcp` + `chmod 640` (service mode:
+#      0640 group muse-mcp). If chgrp is not permitted, copies the key
+#      to `/etc/muse-mcp/key.env` owned 0600 by muse-mcp (parent
+#      `/etc/muse-mcp` gets `chmod 751`, traverse only) and uses the
+#      copy; the original file is untouched. The key is NEVER made
+#      world-readable, and never written into the repo or the unit.
+#   6. Writes the systemd unit to /etc/systemd/system/muse-mcp.service
+#      (from the template) and enables + starts it.
+# Run `install --dry-run <url> [key-file] [tunnel-proxy]` to print the
+# planned changes without applying any of them.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,6 +43,7 @@ CALL="$ROOT/src/mcp_call.py"
 DAEMON_LOG="$ROOT/run/daemon.log"
 
 cmd_status() {
+    _resolve_sock_path
     systemctl status "$SERVICE" --no-pager
     echo "---"
     python3 "$CALL" status
@@ -29,6 +61,7 @@ cmd_logs() {
 }
 
 cmd_test() {
+    _resolve_sock_path
     echo "daemon status:"
     python3 "$CALL" status
     echo "timed tool list via daemon:"
@@ -36,10 +69,17 @@ cmd_test() {
 }
 
 cmd_install() {
-    # muse-mcp-util.sh install <server-url> [key-file] [tunnel-proxy]
+    # muse-mcp-util.sh install [--dry-run] <server-url> [key-file] [tunnel-proxy]
     # Creates the systemd unit from the bundled template, enables it so the
-    # daemon starts at boot, and starts it now. Needs root.
-    if [ "$(id -u)" -ne 0 ]; then
+    # daemon starts at boot, and starts it now. Needs root, except
+    # --dry-run, which only prints the planned permission changes.
+    # See the "Permission changes" header at the top of this file.
+    local dry_run=0
+    if [ "${1:-}" = "--dry-run" ]; then
+        dry_run=1
+        shift
+    fi
+    if [ "$dry_run" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
         echo "install needs root — run with sudo: sudo $0 install <server-url>"
         exit 1
     fi
@@ -47,9 +87,27 @@ cmd_install() {
     local key_file="${2:-${MCP_KEY_FILE:-}}"
     local tunnel_proxy="${3:-${MCP_TUNNEL_PROXY:-}}"
     if [ -z "$server_url" ]; then
-        echo "usage: $0 install <server-url> [key-file] [tunnel-proxy]"
+        echo "usage: $0 install [--dry-run] <server-url> [key-file] [tunnel-proxy]"
         echo "   or set MCP_SERVER_URL and run: $0 install"
         exit 1
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+        echo "dry-run: no changes will be made. Planned permission changes:"
+        echo "  1. useradd muse-mcp (system user, no login) if missing"
+        echo "  2. run dir: chown muse-mcp:muse-mcp + chmod 750 $ROOT/run;"
+        echo "     if chown is not permitted, use /var/lib/muse-mcp/run (750, parent 751)"
+        echo "  3. code: chgrp -R muse-mcp $ROOT/src $ROOT/.venv; if that fails,"
+        echo "     chmod o+rx on dirs + o+r on files under $ROOT/src and $ROOT/.venv/lib,"
+        echo "     plus o+rx on $ROOT, $ROOT/.venv, $ROOT/.venv/bin (traversal only)"
+        echo "  4. ancestors of $ROOT: chmod o+x (traverse only, no read)"
+        if [ -n "$key_file" ]; then
+            echo "  5. key file: chgrp muse-mcp + chmod 640 $key_file; if chgrp fails,"
+            echo "     copy it to /etc/muse-mcp/key.env (0600, muse-mcp; parent 751), original untouched"
+            echo "     ancestors of the key file: chmod o+x (traverse only)"
+        fi
+        echo "  6. write /etc/systemd/system/$SERVICE from the template, daemon-reload, enable + start"
+        echo "  server URL: $server_url"
+        return 0
     fi
     local python="$ROOT/.venv/bin/python"
     [ -x "$python" ] || python="$(command -v python3)"
@@ -67,26 +125,32 @@ cmd_install() {
     mkdir -p "$ROOT/run"
     if chown muse-mcp:muse-mcp "$ROOT/run" 2>/dev/null; then
         chmod 750 "$ROOT/run"
+        echo "run dir: $ROOT/run now owned by muse-mcp (750)"
     else
         run_dir="/var/lib/muse-mcp/run"
         mkdir -p "$run_dir"
         chown muse-mcp:muse-mcp "$run_dir"
         chmod 750 "$run_dir"
         chmod 751 /var/lib/muse-mcp
-        echo "note: cannot chown $ROOT/run (host-owned files); using $run_dir"
+        echo "note: cannot chown $ROOT/run (host-owned files); using $run_dir (750, parent 751)"
     fi
     if ! chgrp -R muse-mcp "$ROOT/src" "$ROOT/.venv" 2>/dev/null; then
-        chmod -R o+rX "$ROOT/src" "$ROOT/.venv" 2>/dev/null || true
+        # Fallback only when chgrp is not permitted (host-owned files):
+        # targeted o+rx on directories, o+r on files, under src/ and
+        # .venv/lib/ only — no blanket recursive chmod on the venv.
+        find "$ROOT/src" "$ROOT/.venv/lib" -type d -exec chmod o+rx {} + 2>/dev/null || true
+        find "$ROOT/src" "$ROOT/.venv/lib" -type f -exec chmod o+r {} + 2>/dev/null || true
+        chmod o+rx "$ROOT" "$ROOT/.venv" "$ROOT/.venv/bin" 2>/dev/null || true
+        echo "note: cannot chgrp code (host-owned files); made $ROOT/src and $ROOT/.venv/lib world-readable (o+rx dirs, o+r files) so muse-mcp can read the public code"
     fi
     chmod g+rx "$ROOT" "$ROOT/src" "$ROOT/.venv" 2>/dev/null || true
-    # Traverse permission on every ancestor of the repo (and of the key
-    # file, below): without +x on e.g. /home/<user>, the service user
-    # cannot reach the repo or the key file at all. +x only, no read.
+    # (4) Ancestor traversal: o+x only, no read.
     _p="$ROOT"
     while [ "$_p" != "/" ] && [ -n "$_p" ]; do
         chmod o+x "$_p" 2>/dev/null || true
         _p="$(dirname "$_p")"
     done
+    echo "ancestors of $ROOT: chmod o+x (traverse only)"
     # Key file: service user needs read access, nobody else does.
     # Normal case: group muse-mcp + 0640. If chgrp is not permitted
     # (host-owned file), copy the key to /etc/muse-mcp/key.env owned
@@ -111,6 +175,7 @@ cmd_install() {
             chmod o+x "$_p" 2>/dev/null || true
             _p="$(dirname "$_p")"
         done
+        echo "ancestors of the key file: chmod o+x (traverse only)"
     fi
     local unit="/etc/systemd/system/$SERVICE"
     sed -e "s|__PYTHON__|$python|g" \
@@ -143,6 +208,7 @@ cmd_uninstall() {
 }
 
 cmd_doctor() {
+    _resolve_sock_path
     echo "== service =="
     systemctl is-active "$SERVICE" || echo "(not active)"
     systemctl is-enabled "$SERVICE" || echo "(not enabled)"
@@ -170,8 +236,9 @@ cmd_doctor() {
 
 cmd_usage() {
     echo "Usage: $0 <command> [args]"
-    echo "  install <url> [key-file] [tunnel-proxy]   create the systemd unit,"
+    echo "  install [--dry-run] <url> [key-file] [tunnel-proxy]  create the systemd unit,"
     echo "                                            enable it (starts at boot) and start it"
+    echo "                                            (--dry-run prints planned permission changes only)"
     echo "  uninstall         stop, disable and remove the systemd unit"
     echo "  status            service status + daemon status"
     echo "  start|stop|restart|enable|disable   systemd service control"
@@ -185,6 +252,15 @@ cmd_usage() {
 
 # Socket lives in the unit's MCP_RUN_DIR when installed, else <repo>/run.
 # mcp_call.py honours MCP_SOCK_PATH, so set it here when the user did not.
+# Re-resolve on every call: the unit may have been (re)installed after
+# this script started, e.g. `install` calls `test` at the end.
+_resolve_sock_path() {
+    if [ -z "${MCP_SOCK_PATH:-}" ] && [ -f "/etc/systemd/system/$SERVICE" ]; then
+        _rd="$(grep -h "^Environment=MCP_RUN_DIR=" "/etc/systemd/system/$SERVICE" 2>/dev/null | sed 's/Environment=MCP_RUN_DIR=//')"
+        if [ -n "${_rd:-}" ]; then export MCP_SOCK_PATH="$_rd/mcp.sock"; fi
+    fi
+}
+
 if [ -z "${MCP_SOCK_PATH:-}" ] && [ -f "/etc/systemd/system/$SERVICE" ]; then
     _rd="$(grep -h "^Environment=MCP_RUN_DIR=" "/etc/systemd/system/$SERVICE" 2>/dev/null | sed 's/Environment=MCP_RUN_DIR=//')"
     if [ -n "${_rd:-}" ]; then export MCP_SOCK_PATH="$_rd/mcp.sock"; fi

@@ -177,7 +177,17 @@ scripts/muse-mcp-util.sh doctor
 
 The key file is only ever loaded for the configured server (`MCP_SERVER_URL`):
 pointing the one-shot client at any other URL never sends that key. Keep the
-key file at `600` permissions and never commit it.
+key file at `0600` permissions and never commit it.
+
+Key-file modes (the two accepted modes, enforced in code — see
+`SECURITY.md` for the full rule):
+
+- **Direct use** — the one-shot client, or the daemon run by the key
+  owner: mode `0600` only. The client never accepts `0640`.
+- **Service use** — the daemon run as the dedicated service user
+  `muse-mcp`: mode `0600`, or mode `0640` with group `muse-mcp`.
+  `0640` with any other group, and every other mode (`0644`, `0660`,
+  `0400`, ...), is rejected by the daemon and the key is never loaded.
 
 ## Notes
 
@@ -196,13 +206,18 @@ key file at `600` permissions and never commit it.
 - The API key lives only in the key file / environment — never in the repo,
   never in logs (daemon log lines are scrubbed), never in shell history
   (prefer the key file over `export`).
-- The key file must be owner-only (`0600`); the daemon and the client
-  refuse a looser file and do not load the key from it. When installed
-  as a service, the file is `0640` group `muse-mcp` so the service user
-  can read it and nobody else can.
-- The daemon socket is `0600`, and the daemon refuses to bind if the
-  socket path is a symlink, under a symlinked directory, or an existing
-  non-socket file.
+- The key file has two accepted modes, enforced in code (see
+  `SECURITY.md`): direct use is `0600` only (the one-shot client never
+  accepts `0640`); service use is `0600`, or `0640` with group
+  `muse-mcp`. `0640` with any other group, and every other mode, is
+  rejected and the key is never loaded.
+- The daemon socket is `0600`. The daemon never unlinks the socket
+  path: it binds a PID-unique temp socket in the same directory and
+  atomically renames it into place, re-validating the destination
+  immediately before the rename. It refuses to bind if the socket path
+  is a symlink, under a symlinked directory, or an existing non-socket
+  file, and on shutdown it removes only a socket it bound itself
+  (inode-checked).
 - The systemd service runs as the dedicated non-root user `muse-mcp`
   with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`,
   `ProtectHome=read-only` (plus `ReadWritePaths` for the run directory),
